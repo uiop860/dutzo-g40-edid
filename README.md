@@ -4,7 +4,7 @@ Fixes macOS Retina HiDPI scaling and 16:9 letterboxing on the **Dutzo G40-IP120Q
 
 ## Why this exists
 
-The factory EDID (`edid/original_edid.bin`) shipped on the G40-IP120QL advertises a 27" 16:9 4K display in its base block:
+The factory EDID shipped on the G40-IP120QL advertises a 27" 16:9 4K display in its base block:
 
 - **Block 0 physical size:** `60 × 33 cm` (16:9) instead of `93 × 39 cm` (21:9)
 - **Block 0 preferred timing:** `3840 × 2160 @ 60Hz` (16:9) plus CEA-861 `3840 × 2160 @ 120Hz` (`VIC 118`)
@@ -14,7 +14,7 @@ Because of that, macOS flags `3840 × 2160` as native and letterboxes custom 21:
 
 ## How it works
 
-1. **`scripts/generate_assets.py`** patches `edid/original_edid.bin` (keeping all four factory `5120 × 2160` DisplayID timings intact while fixing the 21:9 dimensions and removing the bogus 16:9 4K native descriptors) and generates the `scale-resolutions` override plist (`DisplayProductID-120`) for `3840 × 1620`, `3440 × 1440`, and `3360 × 1418` HiDPI.
+1. **`scripts/generate_assets.py`** patches the G40-IP120QL factory EDID (keeping all four factory `5120 × 2160` DisplayID timings intact while fixing the 21:9 dimensions and removing the bogus 16:9 4K native descriptors) and generates the `scale-resolutions` override plist (`DisplayProductID-120`) for `3840 × 1620`, `3440 × 1440`, and `3360 × 1418` HiDPI.
 2. **`src/g40_edid.swift`** uses macOS's `IOAVServiceSetVirtualEDIDMode` on `DCPAVServiceProxy` (`Location: External`) to inject the patched EDID whenever the G40-IP120QL is connected with its factory EDID (login, wake from sleep, or cable replug). Other monitors are ignored, and already-patched state is a no-op.
 3. **`mise run install`** installs `g40-edid` + `patched_edid.bin` into `~/.local/share/dutzo-g40-edid/` and registers a user LaunchAgent (`com.oliverstaehr.dutzo-g40-edid`).
 
