@@ -1,0 +1,236 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import IOKit
+
+@_silgen_name("IOAVServiceCreateWithService")
+private func IOAVServiceCreateWithService(_ allocator: CFAllocator?, _ service: io_service_t) -> Unmanaged<CFTypeRef>?
+
+@_silgen_name("IOAVServiceCopyEDID")
+private func IOAVServiceCopyEDID(_ service: CFTypeRef, _ edid: UnsafeMutablePointer<Unmanaged<CFData>?>) -> IOReturn
+
+@_silgen_name("IOAVServiceSetVirtualEDIDMode")
+private func IOAVServiceSetVirtualEDIDMode(_ service: CFTypeRef, _ mode: UInt32, _ data: CFData?) -> IOReturn
+
+// Dutzo G40-IP120QL EDID header signature: Vendor 0x0e66 (BE), Product 0x0120 (LE)
+private let targetSignature: [UInt8] = [0x0E, 0x66, 0x20, 0x01]
+private let targetVendorID: UInt32 = 0x0E66
+private let targetModelID: UInt32 = 0x0120
+
+private func matchesMonitor(_ edid: Data) -> Bool {
+    guard edid.count >= 12 else { return false }
+    return Array(edid[8..<12]) == targetSignature
+}
+
+private func loadValidatedEDID(at path: String) -> Data {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+        fputs("error: failed to read EDID file at \(path)\n", stderr)
+        exit(1)
+    }
+    guard data.count == 384, matchesMonitor(data) else {
+        fputs("error: \(path) is not a valid 384-byte Dutzo G40-IP120QL EDID\n", stderr)
+        exit(1)
+    }
+    return data
+}
+
+private struct ExternalDisplayService {
+    let avService: CFTypeRef
+    let currentEDID: Data
+}
+
+private func findTargetServices() -> [ExternalDisplayService] {
+    var iter: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &iter) == KERN_SUCCESS else {
+        return []
+    }
+    defer { IOObjectRelease(iter) }
+
+    var matches: [ExternalDisplayService] = []
+    var service = IOIteratorNext(iter)
+    while service != 0 {
+        defer {
+            IOObjectRelease(service)
+            service = IOIteratorNext(iter)
+        }
+        let location = IORegistryEntryCreateCFProperty(service, "Location" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String
+        guard location == "External",
+              let av = IOAVServiceCreateWithService(kCFAllocatorDefault, service)?.takeRetainedValue()
+        else { continue }
+
+        var edidRef: Unmanaged<CFData>?
+        guard IOAVServiceCopyEDID(av, &edidRef) == kIOReturnSuccess,
+              let edid = edidRef?.takeRetainedValue() as Data?,
+              matchesMonitor(edid)
+        else { continue }
+
+        matches.append(ExternalDisplayService(avService: av, currentEDID: edid))
+    }
+    return matches
+}
+
+private func log(_ message: String) {
+    let ts = ISO8601DateFormatter().string(from: Date())
+    print("[\(ts)] \(message)")
+    fflush(stdout)
+}
+
+@discardableResult
+private func applyIfNeeded(targetEDID: Data) -> Bool {
+    let services = findTargetServices()
+    guard !services.isEmpty else {
+        log("G40-IP120QL not connected")
+        return true
+    }
+
+    var allOk = true
+    for item in services {
+        if item.currentEDID == targetEDID {
+            log("G40-IP120QL already using patched EDID")
+            continue
+        }
+        let status = IOAVServiceSetVirtualEDIDMode(item.avService, 1, targetEDID as CFData)
+        if status == kIOReturnSuccess {
+            log("Applied patched EDID to G40-IP120QL")
+        } else {
+            fputs(String(format: "error: IOAVServiceSetVirtualEDIDMode failed (0x%08x)\n", UInt32(bitPattern: status)), stderr)
+            allOk = false
+        }
+    }
+    return allOk
+}
+
+private func resetEDID() -> Bool {
+    let services = findTargetServices()
+    guard !services.isEmpty else {
+        log("G40-IP120QL not connected")
+        return true
+    }
+
+    var allOk = true
+    for item in services {
+        let status = IOAVServiceSetVirtualEDIDMode(item.avService, 0, nil)
+        if status == kIOReturnSuccess {
+            log("Reset G40-IP120QL to factory EDID")
+        } else {
+            fputs(String(format: "error: reset failed (0x%08x)\n", UInt32(bitPattern: status)), stderr)
+            allOk = false
+        }
+    }
+    return allOk
+}
+
+private func printStatus(expectedEDID: Data?) {
+    let services = findTargetServices()
+    if services.isEmpty {
+        print("G40-IP120QL: not connected")
+    } else {
+        for (idx, item) in services.enumerated() {
+            let wCm = item.currentEDID[21]
+            let hCm = item.currentEDID[22]
+            let state: String
+            if let expected = expectedEDID {
+                state = (item.currentEDID == expected) ? "patched" : "factory/other"
+            } else {
+                state = (wCm == 93 && hCm == 39) ? "patched" : "factory"
+            }
+            print("G40-IP120QL[\(idx)]: EDID=\(state) (size=\(wCm)x\(hCm)cm)")
+        }
+    }
+
+    var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    if CGGetOnlineDisplayList(16, &displays, &count) == .success {
+        for d in displays.prefix(Int(count)) where CGDisplayVendorNumber(d) == targetVendorID && CGDisplayModelNumber(d) == targetModelID {
+            if let mode = CGDisplayCopyDisplayMode(d) {
+                let kind = (mode.pixelWidth > mode.width) ? "HiDPI" : "LoDPI"
+                let hz = Int(mode.refreshRate.rounded())
+                print("Active mode: \(mode.width)x\(mode.height) (\(mode.pixelWidth)x\(mode.pixelHeight) \(kind)) @\(hz)Hz")
+            }
+        }
+    }
+}
+
+private final class DisplayWatcher {
+    private let targetEDID: Data
+    private var pendingCheck: DispatchWorkItem?
+
+    init(targetEDID: Data) {
+        self.targetEDID = targetEDID
+    }
+
+    func scheduleCheck(reason: String, delay: TimeInterval = 1.0) {
+        pendingCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            log("Checking display (\(reason))")
+            applyIfNeeded(targetEDID: self.targetEDID)
+        }
+        pendingCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func start() -> Never {
+        applyIfNeeded(targetEDID: targetEDID)
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
+            guard let userInfo else { return }
+            // Wait for post-reconfiguration notifications rather than beginConfigurationFlag.
+            if flags.contains(.beginConfigurationFlag) { return }
+            let watcher = Unmanaged<DisplayWatcher>.fromOpaque(userInfo).takeUnretainedValue()
+            watcher.scheduleCheck(reason: "display reconfiguration")
+        }, context)
+
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.scheduleCheck(reason: "screens did wake", delay: 1.5)
+        }
+        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.scheduleCheck(reason: "system did wake", delay: 2.0)
+        }
+
+        log("Watching for G40-IP120QL display changes")
+        RunLoop.main.run()
+        exit(0)
+    }
+}
+
+private func printUsage() {
+    print("""
+    Usage:
+      g40-edid apply <patched_edid.bin>
+      g40-edid watch <patched_edid.bin>
+      g40-edid reset
+      g40-edid status [patched_edid.bin]
+    """)
+}
+
+let args = CommandLine.arguments
+guard args.count >= 2 else {
+    printUsage()
+    exit(1)
+}
+
+switch args[1] {
+case "apply":
+    guard args.count >= 3 else { printUsage(); exit(1) }
+    let edid = loadValidatedEDID(at: args[2])
+    exit(applyIfNeeded(targetEDID: edid) ? 0 : 2)
+case "watch":
+    guard args.count >= 3 else { printUsage(); exit(1) }
+    let edid = loadValidatedEDID(at: args[2])
+    DisplayWatcher(targetEDID: edid).start()
+case "reset":
+    exit(resetEDID() ? 0 : 2)
+case "status":
+    let expected = (args.count >= 3) ? loadValidatedEDID(at: args[2]) : nil
+    printStatus(expectedEDID: expected)
+case "-h", "--help", "help":
+    printUsage()
+default:
+    fputs("error: unknown command '\(args[1])'\n", stderr)
+    printUsage()
+    exit(1)
+}

@@ -1,0 +1,55 @@
+[tasks.assets]
+description = "Generate patched EDID binary and macOS display override plist"
+run = "python3 scripts/generate_assets.py"
+
+[tasks.build]
+description = "Build patched assets and compile the g40-edid Swift binary"
+depends = ["assets"]
+run = """
+mkdir -p build
+swiftc -O src/g40_edid.swift -o build/g40-edid -framework IOKit -framework CoreGraphics -framework AppKit -framework Foundation
+"""
+
+[tasks.test]
+description = "Verify generated EDID, display override plist, and compiled binary"
+depends = ["build"]
+run = "python3 scripts/test.py"
+
+[tasks.install]
+description = "Build and install the macOS LaunchAgent (and update display override if changed)"
+depends = ["build"]
+run = "bash scripts/install.sh"
+
+[tasks.install-override]
+description = "Install/update the system scale-resolutions override plist (requires sudo)"
+depends = ["assets"]
+run = """
+sudo mkdir -p /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-e66
+sudo install -o root -g wheel -m 644 build/DisplayProductID-120 /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-e66/DisplayProductID-120
+plutil -lint /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-e66/DisplayProductID-120
+echo "Installed override plist. Reboot or replug monitor to reload new scale-resolutions."
+"""
+
+[tasks.uninstall]
+description = "Unload and remove the LaunchAgent and reset the monitor to factory EDID"
+run = "bash scripts/uninstall.sh"
+
+[tasks.apply]
+description = "Apply the patched EDID live once (without installing the LaunchAgent)"
+depends = ["build"]
+run = "./build/g40-edid apply build/patched_edid.bin"
+
+[tasks.reset]
+description = "Reset the monitor back to its factory EDID immediately"
+depends = ["build"]
+run = "./build/g40-edid reset"
+
+[tasks.status]
+description = "Show LaunchAgent status, active EDID state, and current display mode"
+depends = ["build"]
+run = """
+echo "=== LaunchAgent ==="
+launchctl print "gui/$(id -u)/com.oliverstaehr.dutzo-g40-edid" 2>/dev/null | grep -E 'state =|pid =' || echo "not loaded"
+echo "=== Display ==="
+./build/g40-edid status build/patched_edid.bin
+"""
