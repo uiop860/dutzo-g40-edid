@@ -155,6 +155,8 @@ private func printStatus(expectedEDID: Data?) {
 private final class DisplayWatcher {
     private let targetEDID: Data
     private var pendingCheck: DispatchWorkItem?
+    private var notifyPort: IONotificationPortRef?
+    private var matchedIter: io_iterator_t = 0
 
     init(targetEDID: Data) {
         self.targetEDID = targetEDID
@@ -171,10 +173,53 @@ private final class DisplayWatcher {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func registerIOKitNotification(context: UnsafeMutableRawPointer) {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        notifyPort = port
+        CFRunLoopAddSource(
+            CFRunLoopGetMain(),
+            IONotificationPortGetRunLoopSource(port).takeUnretainedValue(),
+            .defaultMode
+        )
+
+        let callback: IOServiceMatchingCallback = { refCon, iter in
+            var service = IOIteratorNext(iter)
+            while service != 0 {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iter)
+            }
+            guard let refCon else { return }
+            let watcher = Unmanaged<DisplayWatcher>.fromOpaque(refCon).takeUnretainedValue()
+            watcher.scheduleCheck(reason: "IOKit DCPAVServiceProxy matched", delay: 1.5)
+        }
+
+        let kr = IOServiceAddMatchingNotification(
+            port,
+            kIOMatchedNotification,
+            IOServiceMatching("DCPAVServiceProxy"),
+            callback,
+            context,
+            &matchedIter
+        )
+        if kr == KERN_SUCCESS {
+            // Drain initial iterator to arm future hotplug notifications.
+            var service = IOIteratorNext(matchedIter)
+            while service != 0 {
+                IOObjectRelease(service)
+                service = IOIteratorNext(matchedIter)
+            }
+        }
+    }
+
     func start() -> Never {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
         applyIfNeeded(targetEDID: targetEDID)
 
         let context = Unmanaged.passUnretained(self).toOpaque()
+        registerIOKitNotification(context: context)
+
         CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
             guard let userInfo else { return }
             // Wait for post-reconfiguration notifications rather than beginConfigurationFlag.
@@ -192,7 +237,7 @@ private final class DisplayWatcher {
         }
 
         log("Watching for G40-IP120QL display changes")
-        RunLoop.main.run()
+        app.run()
         exit(0)
     }
 }
