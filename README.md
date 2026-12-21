@@ -30,6 +30,23 @@ mise run reset            # Immediately revert to the factory EDID
 mise run uninstall        # Remove LaunchAgent and installed files
 ```
 
+## Troubleshooting
+
+### Moving windows appear split down the middle at 120 Hz
+
+When dragging a window up or down, the left and right halves may briefly appear
+out of step at the center of the screen. We saw this across multiple apps at
+`3840 × 1620` HiDPI with the patched EDID active.
+
+1. Open **System Settings → Displays** and select the **G40-IP120QL**.
+2. Change **Refresh Rate** to **100 Hz** without changing the resolution.
+3. Drag a window up and down across the center to check whether the split clears.
+4. Switch back to **120 Hz** and repeat the test.
+
+In our test, the split disappeared at 100 Hz and stayed gone after switching
+back to 120 Hz. The EDID patch stayed active throughout. The cause is unknown.
+If it recurs, note whether it followed sleep, a cable reconnect, or a mode change.
+
 ## Customizing scaled resolutions
 
 Edit `CUSTOM_HIDPI_RESOLUTIONS` in `scripts/generate_assets.py`, then run:
