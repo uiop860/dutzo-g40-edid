@@ -177,6 +177,17 @@ private func resetEDID() -> Bool {
     return allOk
 }
 
+private func onlineTargetModes() -> [CGDisplayMode] {
+    var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(16, &displays, &count) == .success else { return [] }
+    return displays.prefix(Int(count)).compactMap { display in
+        guard CGDisplayVendorNumber(display) == targetVendorID,
+              CGDisplayModelNumber(display) == targetModelID else { return nil }
+        return CGDisplayCopyDisplayMode(display)
+    }
+}
+
 private func printStatus(expectedEDID: Data?) {
     let services = findTargetServices()
     if services.isEmpty {
@@ -200,16 +211,10 @@ private func printStatus(expectedEDID: Data?) {
         }
     }
 
-    var displays = [CGDirectDisplayID](repeating: 0, count: 16)
-    var count: UInt32 = 0
-    if CGGetOnlineDisplayList(16, &displays, &count) == .success {
-        for d in displays.prefix(Int(count)) where CGDisplayVendorNumber(d) == targetVendorID && CGDisplayModelNumber(d) == targetModelID {
-            if let mode = CGDisplayCopyDisplayMode(d) {
-                let kind = (mode.pixelWidth > mode.width) ? "HiDPI" : "LoDPI"
-                let hz = Int(mode.refreshRate.rounded())
-                print("Active mode: \(mode.width)x\(mode.height) (\(mode.pixelWidth)x\(mode.pixelHeight) \(kind)) @\(hz)Hz")
-            }
-        }
+    for mode in onlineTargetModes() {
+        let kind = (mode.pixelWidth > mode.width) ? "HiDPI" : "LoDPI"
+        let hz = Int(mode.refreshRate.rounded())
+        print("Active mode: \(mode.width)x\(mode.height) (\(mode.pixelWidth)x\(mode.pixelHeight) \(kind)) @\(hz)Hz")
     }
     print("Accessibility (brightness keys): \(AXIsProcessTrusted() ? "granted" : "not granted")")
 }
@@ -740,18 +745,15 @@ private final class DisplayWatcher {
         if session.observe(Set(services.map(\.path)), now: ProcessInfo.processInfo.systemUptime) {
             scheduleCheck(reason: "confirm disconnect", delay: 2)
         }
+        // IOKit can read the EDID before macOS has finished bringing up the link.
+        guard onlineTargetModes().count >= services.count else {
+            log("Waiting for macOS to bring the G40 online before patching")
+            return
+        }
         applyIfNeeded(targetEDID: targetEDID, services: services, session: session)
     }
 
-    private func displayDetected(reason: String) {
-        // Keep the delayed scan for proxies whose EDID isn't readable at first match.
-        // Never debounce the first attempt behind subsequent mode changes.
-        log("Checking display immediately (\(reason))")
-        checkDisplays()
-        scheduleCheck(reason: "verify after \(reason)")
-    }
-
-    private func scheduleCheck(reason: String, delay: TimeInterval = 1.0) {
+    func scheduleCheck(reason: String, delay: TimeInterval = 1.0) {
         pendingCheck?.cancel()
         brightnessKeys.invalidateCache()
         let work = DispatchWorkItem { [weak self] in
@@ -780,7 +782,7 @@ private final class DisplayWatcher {
             }
             guard let refCon else { return }
             let watcher = Unmanaged<DisplayWatcher>.fromOpaque(refCon).takeUnretainedValue()
-            watcher.displayDetected(reason: "IOKit DCPAVServiceProxy matched")
+            watcher.scheduleCheck(reason: "IOKit DCPAVServiceProxy matched", delay: 1.5)
         }
 
         let kr = IOServiceAddMatchingNotification(
@@ -805,7 +807,7 @@ private final class DisplayWatcher {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
-        checkDisplays()
+        scheduleCheck(reason: "startup")
 
         let context = Unmanaged.passUnretained(self).toOpaque()
         registerIOKitNotification(context: context)
@@ -815,13 +817,7 @@ private final class DisplayWatcher {
             // Wait for post-reconfiguration notifications rather than beginConfigurationFlag.
             if flags.contains(.beginConfigurationFlag) { return }
             let watcher = Unmanaged<DisplayWatcher>.fromOpaque(userInfo).takeUnretainedValue()
-            DispatchQueue.main.async {
-                if flags.contains(.addFlag) {
-                    watcher.displayDetected(reason: "display added")
-                } else {
-                    watcher.scheduleCheck(reason: "display reconfiguration")
-                }
-            }
+            DispatchQueue.main.async { watcher.scheduleCheck(reason: "display reconfiguration") }
         }, context)
 
         let nc = NSWorkspace.shared.notificationCenter
