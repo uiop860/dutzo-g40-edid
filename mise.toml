@@ -5,10 +5,14 @@ run = "python3 scripts/generate_assets.py"
 [tasks.build]
 description = "Build patched assets and compile the g40-edid Swift binary"
 depends = ["assets"]
-run = """
+run = '''
 mkdir -p build
 swiftc -O src/g40_edid.swift -o build/g40-edid -framework IOKit -framework CoreGraphics -framework AppKit -framework Foundation
-"""
+SIGN_ID="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)}"
+if [ -n "$SIGN_ID" ]; then
+  codesign --force --sign "$SIGN_ID" --identifier "com.oliverstaehr.dutzo-g40-edid" build/g40-edid
+fi
+'''
 
 [tasks.test]
 description = "Verify generated EDID, display override plist, and compiled binary"
