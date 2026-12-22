@@ -93,7 +93,9 @@ private func findTargetServices() -> [ExternalDisplayService] {
 }
 
 private func log(_ message: String) {
-    let ts = ISO8601DateFormatter().string(from: Date())
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let ts = formatter.string(from: Date())
     print("[\(ts)] \(message)")
     fflush(stdout)
 }
@@ -741,7 +743,15 @@ private final class DisplayWatcher {
         applyIfNeeded(targetEDID: targetEDID, services: services, session: session)
     }
 
-    func scheduleCheck(reason: String, delay: TimeInterval = 1.0) {
+    private func displayDetected(reason: String) {
+        // Keep the delayed scan for proxies whose EDID isn't readable at first match.
+        // Never debounce the first attempt behind subsequent mode changes.
+        log("Checking display immediately (\(reason))")
+        checkDisplays()
+        scheduleCheck(reason: "verify after \(reason)")
+    }
+
+    private func scheduleCheck(reason: String, delay: TimeInterval = 1.0) {
         pendingCheck?.cancel()
         brightnessKeys.invalidateCache()
         let work = DispatchWorkItem { [weak self] in
@@ -770,7 +780,7 @@ private final class DisplayWatcher {
             }
             guard let refCon else { return }
             let watcher = Unmanaged<DisplayWatcher>.fromOpaque(refCon).takeUnretainedValue()
-            watcher.scheduleCheck(reason: "IOKit DCPAVServiceProxy matched", delay: 1.5)
+            watcher.displayDetected(reason: "IOKit DCPAVServiceProxy matched")
         }
 
         let kr = IOServiceAddMatchingNotification(
@@ -805,7 +815,13 @@ private final class DisplayWatcher {
             // Wait for post-reconfiguration notifications rather than beginConfigurationFlag.
             if flags.contains(.beginConfigurationFlag) { return }
             let watcher = Unmanaged<DisplayWatcher>.fromOpaque(userInfo).takeUnretainedValue()
-            DispatchQueue.main.async { watcher.scheduleCheck(reason: "display reconfiguration") }
+            DispatchQueue.main.async {
+                if flags.contains(.addFlag) {
+                    watcher.displayDetected(reason: "display added")
+                } else {
+                    watcher.scheduleCheck(reason: "display reconfiguration")
+                }
+            }
         }, context)
 
         let nc = NSWorkspace.shared.notificationCenter
