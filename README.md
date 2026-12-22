@@ -15,7 +15,7 @@ Because of that, macOS flags `3840 × 2160` as native and letterboxes custom 21:
 ## How it works
 
 1. **`scripts/generate_assets.py`** patches the G40-IP120QL factory EDID (keeping all four factory `5120 × 2160` DisplayID timings intact while fixing the 21:9 dimensions and removing the bogus 16:9 4K native descriptors) and generates the `scale-resolutions` override plist (`DisplayProductID-120`) for `3840 × 1620`, `3440 × 1440`, and `3360 × 1418` HiDPI.
-2. **`src/g40_edid.swift`** uses macOS's `IOAVServiceSetVirtualEDIDMode` on `DCPAVServiceProxy` (`Location: External`) to inject the patched EDID whenever the G40-IP120QL is connected with its factory EDID (login, wake from sleep, or cable replug). Other monitors are ignored, and already-patched state is a no-op.
+2. **`src/g40_edid.swift`** uses macOS's `IOAVServiceSetVirtualEDIDMode` on `DCPAVServiceProxy` (`Location: External`) to inject the patched EDID once per detected G40-IP120QL connection. The watcher remembers each display path after a successful write or an already-patched reading. Wake and mode changes cannot trigger another write until two checks at least two seconds apart see the monitor absent. A quick unplug and replug can count as the same connection. Use `mise run apply` if the monitor loses its patch without a confirmed disconnect.
 3. **`mise run install`** installs `g40-edid` + `patched_edid.bin` into `~/.local/share/dutzo-g40-edid/` and registers a user LaunchAgent (`com.oliverstaehr.dutzo-g40-edid`).
 
 ## Usage

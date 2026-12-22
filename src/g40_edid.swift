@@ -35,6 +35,7 @@ private func loadValidatedEDID(at path: String) -> Data {
 }
 
 private struct ExternalDisplayService {
+    let path: String
     let avService: CFTypeRef
     let currentEDID: Data
 }
@@ -65,7 +66,9 @@ private func findTargetServices() -> [ExternalDisplayService] {
               matchesMonitor(edid)
         else { continue }
 
-        matches.append(ExternalDisplayService(avService: av, currentEDID: edid))
+        // A proxy can be recreated during mode changes. Track its location instead of its object ID.
+        guard let path = IORegistryEntryCopyPath(service, kIOServicePlane)?.takeRetainedValue() else { continue }
+        matches.append(ExternalDisplayService(path: path as String, avService: av, currentEDID: edid))
     }
     return matches
 }
@@ -76,9 +79,38 @@ private func log(_ message: String) {
     fflush(stdout)
 }
 
+private final class PatchSession {
+    private var handled = Set<String>()
+    private var missingSince: [String: TimeInterval] = [:]
+
+    func handle(_ path: String, apply: () -> Bool) -> Bool {
+        guard !handled.contains(path) else { return true }
+        guard apply() else { return false }
+        handled.insert(path)
+        return true
+    }
+
+    // Require two observations separated by at least two seconds before rearming.
+    func observe(_ connected: Set<String>, now: TimeInterval) -> Bool {
+        for path in handled {
+            if connected.contains(path) {
+                missingSince[path] = nil
+            } else if let start = missingSince[path] {
+                if now - start >= 2 {
+                    handled.remove(path)
+                    missingSince[path] = nil
+                }
+            } else {
+                missingSince[path] = now
+            }
+        }
+        return !missingSince.isEmpty
+    }
+}
+
 @discardableResult
-private func applyIfNeeded(targetEDID: Data) -> Bool {
-    let services = findTargetServices()
+private func applyIfNeeded(targetEDID: Data, services: [ExternalDisplayService] = findTargetServices(),
+                           session: PatchSession = PatchSession()) -> Bool {
     guard !services.isEmpty else {
         log("G40-IP120QL not connected")
         return true
@@ -86,17 +118,20 @@ private func applyIfNeeded(targetEDID: Data) -> Bool {
 
     var allOk = true
     for item in services {
-        if item.currentEDID == targetEDID {
-            log("G40-IP120QL already using patched EDID")
-            continue
-        }
-        let status = IOAVServiceSetVirtualEDIDMode(item.avService, 1, targetEDID as CFData)
-        if status == kIOReturnSuccess {
+        let ok = session.handle(item.path) {
+            if item.currentEDID == targetEDID {
+                log("G40-IP120QL already using patched EDID")
+                return true
+            }
+            let status = IOAVServiceSetVirtualEDIDMode(item.avService, 1, targetEDID as CFData)
+            guard status == kIOReturnSuccess else {
+                fputs(String(format: "error: IOAVServiceSetVirtualEDIDMode failed (0x%08x)\n", UInt32(bitPattern: status)), stderr)
+                return false
+            }
             log("Applied patched EDID to G40-IP120QL")
-        } else {
-            fputs(String(format: "error: IOAVServiceSetVirtualEDIDMode failed (0x%08x)\n", UInt32(bitPattern: status)), stderr)
-            allOk = false
+            return true
         }
+        if !ok { allOk = false }
     }
     return allOk
 }
@@ -154,6 +189,7 @@ private func printStatus(expectedEDID: Data?) {
 
 private final class DisplayWatcher {
     private let targetEDID: Data
+    private let session = PatchSession()
     private var pendingCheck: DispatchWorkItem?
     private var notifyPort: IONotificationPortRef?
     private var matchedIter: io_iterator_t = 0
@@ -162,12 +198,20 @@ private final class DisplayWatcher {
         self.targetEDID = targetEDID
     }
 
+    private func checkDisplays() {
+        let services = findTargetServices()
+        if session.observe(Set(services.map(\.path)), now: ProcessInfo.processInfo.systemUptime) {
+            scheduleCheck(reason: "confirm disconnect", delay: 2)
+        }
+        applyIfNeeded(targetEDID: targetEDID, services: services, session: session)
+    }
+
     func scheduleCheck(reason: String, delay: TimeInterval = 1.0) {
         pendingCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             log("Checking display (\(reason))")
-            applyIfNeeded(targetEDID: self.targetEDID)
+            self.checkDisplays()
         }
         pendingCheck = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -215,7 +259,7 @@ private final class DisplayWatcher {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
 
-        applyIfNeeded(targetEDID: targetEDID)
+        checkDisplays()
 
         let context = Unmanaged.passUnretained(self).toOpaque()
         registerIOKitNotification(context: context)
@@ -225,7 +269,7 @@ private final class DisplayWatcher {
             // Wait for post-reconfiguration notifications rather than beginConfigurationFlag.
             if flags.contains(.beginConfigurationFlag) { return }
             let watcher = Unmanaged<DisplayWatcher>.fromOpaque(userInfo).takeUnretainedValue()
-            watcher.scheduleCheck(reason: "display reconfiguration")
+            DispatchQueue.main.async { watcher.scheduleCheck(reason: "display reconfiguration") }
         }, context)
 
         let nc = NSWorkspace.shared.notificationCenter
@@ -252,6 +296,29 @@ private func printUsage() {
     """)
 }
 
+#if PATCH_SESSION_TEST
+private let session = PatchSession()
+private var writes = 0
+private func check(_ port: String) {
+    precondition(session.handle(port) { writes += 1; return true })
+}
+precondition(!session.handle("A") { false })
+check("A")
+check("A")
+precondition(writes == 1)
+precondition(session.observe([], now: 0))
+precondition(!session.observe(["A"], now: 1))
+check("A")
+precondition(writes == 1)
+check("B")
+precondition(session.observe(["B"], now: 2))
+precondition(session.observe(["B"], now: 3))
+precondition(!session.observe(["B"], now: 4))
+check("A")
+check("B")
+precondition(writes == 3)
+print("Patch session checks: OK")
+#else
 let args = CommandLine.arguments
 guard args.count >= 2 else {
     printUsage()
@@ -279,3 +346,4 @@ default:
     printUsage()
     exit(1)
 }
+#endif

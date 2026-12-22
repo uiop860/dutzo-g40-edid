@@ -13,7 +13,11 @@ swiftc -O src/g40_edid.swift -o build/g40-edid -framework IOKit -framework CoreG
 [tasks.test]
 description = "Verify generated EDID, display override plist, and compiled binary"
 depends = ["build"]
-run = "python3 scripts/test.py"
+run = """
+python3 scripts/test.py
+swiftc -D PATCH_SESSION_TEST src/g40_edid.swift -o build/test-session
+./build/test-session
+"""
 
 [tasks.install]
 description = "Build and install the macOS LaunchAgent (and update display override if changed)"
