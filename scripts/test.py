@@ -64,7 +64,8 @@ def check_plist() -> None:
 
 def check_binary() -> None:
     assert BIN_PATH.is_file(), f"Missing compiled binary at {BIN_PATH}"
-    subprocess.run([str(BIN_PATH), "--help"], check=True, stdout=subprocess.DEVNULL)
+    help_res = subprocess.run([str(BIN_PATH), "--help"], check=True, text=True, capture_output=True)
+    assert "brightness" in help_res.stdout, "Expected 'brightness' subcommand in --help output"
     res = subprocess.run([str(BIN_PATH), "status", str(EDID_PATH)], check=True, text=True, capture_output=True)
     print("Binary status check: OK")
     for line in res.stdout.strip().splitlines():

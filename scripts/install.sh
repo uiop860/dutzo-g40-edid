@@ -41,7 +41,9 @@ EOF
 
 plutil -lint "$AGENT_PLIST" >/dev/null
 
-launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+if launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null; then
+  sleep 0.5
+fi
 launchctl bootstrap "$GUI_DOMAIN" "$AGENT_PLIST"
 
 echo "Installed and started LaunchAgent: $LABEL"
